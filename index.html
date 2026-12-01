@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>라인아트 메이커</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--card:#f3f3f3;--line:#d0d0d0;--accent:#2b6cb0}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#eee;--card:#222;--line:#444;--accent:#63a4e8}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Malgun Gothic",sans-serif}
+main{max-width:1000px;margin:0 auto}
+h1{font-size:1.3rem;margin:0 0 12px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+button,select{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
+button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+.slider{display:flex;align-items:center;gap:10px;margin-top:8px}
+.slider span:first-child{width:130px;font-size:.9rem}
+.slider input{flex:1}
+.slider output{width:32px;text-align:right;font-variant-numeric:tabular-nums}
+.views{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (max-width:640px){.views{grid-template-columns:1fr}}
+.views div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px;text-align:center;min-height:120px}
+canvas{max-width:100%;height:auto;background:#fff}
+small{opacity:.7}
+#drop.over{outline:2px dashed var(--accent)}
+</style>
+</head>
+<body>
+<main id="drop">
+<h1>라인아트 메이커</h1>
+<div class="panel">
+  <div class="row">
+    <button class="primary" id="openBtn">사진 열기</button>
+    <input type="file" id="file" accept="image/*" hidden>
+    <select id="method">
+      <option value="adaptive">선화 (굵고 또렷함)</option>
+      <option value="sketch">연필 스케치</option>
+      <option value="edge">윤곽선 (Sobel)</option>
+    </select>
+    <button id="saveBtn">PNG 저장</button>
+    <small>사진을 화면에 끌어다 놓아도 돼요. 모든 처리는 내 브라우저 안에서만 이뤄져요.</small>
+  </div>
+  <div class="slider"><span>세부 조절(민감도)</span><input type="range" id="v" min="1" max="100" value="25"><output id="vo"></output></div>
+  <div class="slider"><span>노이즈 제거</span><input type="range" id="blur" min="0" max="6" value="1"><output id="bo"></output></div>
+  <div class="slider"><span>선 굵기</span><input type="range" id="thick" min="0" max="5" value="0"><output id="to"></output></div>
+</div>
+<div class="views">
+  <div><canvas id="src"></canvas><p><small>원본</small></p></div>
+  <div><canvas id="out"></canvas><p><small>결과</small></p></div>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const DEFAULTS = {adaptive:25, sketch:40, edge:50};
+let W = 0, H = 0, gray = null, timer = null;
+
+// 한 방향 박스 블러 (경계는 가장자리 값 복제)
+function pass(src, dst, lines, len, step, lineStep, r){
+  const n = 2*r + 1, cl = i => i < 0 ? 0 : (i >= len ? len-1 : i);
+  for (let l = 0; l < lines; l++){
+    const b = l*lineStep; let acc = 0;
+    for (let i = -r; i <= r; i++) acc += src[b + cl(i)*step];
+    for (let x = 0; x < len; x++){
+      dst[b + x*step] = acc / n;
+      acc += src[b + cl(x+r+1)*step] - src[b + cl(x-r)*step];
+    }
+  }
+}
+function box(src, r){
+  if (r < 1) return src;
+  const t = new Float32Array(src.length), o = new Float32Array(src.length);
+  pass(src, t, H, W, 1, W, r);
+  pass(t, o, W, H, W, 1, r);
+  return o;
+}
+function gauss(src, r){ let a = src; for (let i = 0; i < 3; i++) a = box(a, r); return a; }
+
+function loadImage(file){
+  const img = new Image();
+  img.onload = () => {
+    const s = Math.min(1, 1600 / Math.max(img.width, img.height));
+    W = Math.round(img.width * s); H = Math.round(img.height * s);
+    const c = $('src'); c.width = W; c.height = H;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(img, 0, 0, W, H);
+    const d = ctx.getImageData(0, 0, W, H).data;
+    gray = new Float32Array(W*H);
+    for (let i = 0; i < W*H; i++) gray[i] = 0.299*d[i*4] + 0.587*d[i*4+1] + 0.114*d[i*4+2];
+    render();
+  };
+  img.src = URL.createObjectURL(file);
+}
+
+function render(){
+  if (!gray) return;
+  const m = $('method').value, v = +$('v').value, nb = +$('blur').value, th = +$('thick').value;
+  $('vo').value = v; $('bo').value = nb; $('to').value = th;
+  const g = nb > 0 ? gauss(gray, nb) : gray;
+  const N = W*H, res = new Float32Array(N);
+
+  if (m === 'sketch'){
+    const inv = new Float32Array(N);
+    for (let i = 0; i < N; i++) inv[i] = 255 - g[i];
+    const b = gauss(inv, Math.max(1, Math.round(v/8)));
+    for (let i = 0; i < N; i++) res[i] = Math.min(255, g[i]*256 / (255 - b[i] + 1));
+  } else if (m === 'edge'){
+    const T = v*2;
+    for (let y = 1; y < H-1; y++) for (let x = 1; x < W-1; x++){
+      const i = y*W + x;
+      const gx = -g[i-W-1] + g[i-W+1] - 2*g[i-1] + 2*g[i+1] - g[i+W-1] + g[i+W+1];
+      const gy = -g[i-W-1] - 2*g[i-W] - g[i-W+1] + g[i+W-1] + 2*g[i+W] + g[i+W+1];
+      res[i] = Math.hypot(gx, gy) > T ? 0 : 255;
+    }
+    res.fill(255, 0, W); res.fill(255, N-W);
+  } else {
+    const C = v/100*20, mean = box(g, Math.round(Math.max(W, H)/300) + 1);
+    for (let i = 0; i < N; i++) res[i] = g[i] > mean[i] - C ? 255 : 0;
+  }
+
+  if (th > 0){
+    const mask = new Float32Array(N);
+    for (let i = 0; i < N; i++) mask[i] = res[i] < 128 ? 1 : 0;
+    const d = box(mask, th);
+    for (let i = 0; i < N; i++) res[i] = d[i] > 0.0001 ? 0 : 255;
+  }
+
+  const c = $('out'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d'), id = ctx.createImageData(W, H);
+  for (let i = 0; i < N; i++){
+    const p = i*4, val = res[i];
+    id.data[p] = id.data[p+1] = id.data[p+2] = val; id.data[p+3] = 255;
+  }
+  ctx.putImageData(id, 0, 0);
+}
+function schedule(){ clearTimeout(timer); timer = setTimeout(render, 80); }
+
+$('openBtn').onclick = () => $('file').click();
+$('file').onchange = e => e.target.files[0] && loadImage(e.target.files[0]);
+$('method').onchange = () => { $('v').value = DEFAULTS[$('method').value]; schedule(); };
+['v','blur','thick'].forEach(id => $(id).oninput = schedule);
+$('saveBtn').onclick = () => {
+  if (!gray) return alert('먼저 사진을 열어주세요.');
+  $('out').toBlob(b => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(b); a.download = 'lineart.png'; a.click();
+  });
+};
+const drop = $('drop');
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => {
+  e.preventDefault(); drop.classList.remove('over');
+  const f = e.dataTransfer.files[0];
+  if (f && f.type.startsWith('image/')) loadImage(f);
+};
+$('vo').value = $('v').value; $('bo').value = $('blur').value; $('to').value = $('thick').value;
+</script>
+</body>
+</html>
